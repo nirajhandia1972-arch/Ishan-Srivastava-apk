@@ -1,0 +1,254 @@
+package com.ishan.cyberwifi
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.TrafficStats
+import android.net.wifi.WifiConfiguration
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.os.Build
+import android.os.Bundle
+import android.os.PatternMatcher
+import android.telephony.TelephonyManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.Locale
+
+class MainActivity : Activity() {
+    private lateinit var webView: WebView
+    private var lastRxBytes: Long = 0
+    private var lastTxBytes: Long = 0
+    private var lastSpeedTime: Long = 0
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.parseColor("#020403")
+        window.navigationBarColor = Color.parseColor("#020403")
+        lastRxBytes = TrafficStats.getTotalRxBytes()
+        lastTxBytes = TrafficStats.getTotalTxBytes()
+        lastSpeedTime = System.currentTimeMillis()
+        requestAppPermissions()
+
+        webView = WebView(this)
+        webView.setBackgroundColor(Color.parseColor("#020403"))
+        webView.settings.javaScriptEnabled = true
+        webView.settings.domStorageEnabled = true
+        webView.webViewClient = WebViewClient()
+        webView.addJavascriptInterface(CyberBridge(), "AndroidBridge")
+        webView.loadUrl("file:///android_asset/index.html")
+        setContentView(webView)
+    }
+
+    private fun requestAppPermissions() {
+        val perms = arrayOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION,
+            Manifest.permission.READ_PHONE_STATE
+        )
+        val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 101)
+    }
+
+    private fun freqToChannel(freq: Int): Int = when {
+        freq == 2484 -> 14
+        freq in 2412..2472 -> (freq - 2412) / 5 + 1
+        freq in 5170..5825 -> (freq - 5000) / 5
+        else -> 0
+    }
+
+    private fun intToIp(ip: Int): String =
+        "${ip and 0xFF}.${(ip shr 8) and 0xFF}.${(ip shr 16) and 0xFF}.${(ip shr 24) and 0xFF}"
+
+    inner class CyberBridge {
+        @Suppress("DEPRECATION")
+        @JavascriptInterface
+        fun scanWifi(): String {
+            val arr = JSONArray()
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                wm.startScan()
+                for (r in wm.scanResults ?: emptyList()) {
+                    val obj = JSONObject()
+                    val cap = r.capabilities ?: ""
+                    val sec = when {
+                        cap.contains("WPA3") -> "WPA3"
+                        cap.contains("WPA2") -> "WPA2"
+                        cap.contains("WPA") -> "WPA"
+                        cap.contains("WEP") -> "WEP"
+                        else -> "OPEN"
+                    }
+                    obj.put("ssid", if (r.SSID.isNullOrEmpty()) "<Hidden>" else r.SSID)
+                    obj.put("level", r.level)
+                    obj.put("frequency", r.frequency)
+                    obj.put("channel", freqToChannel(r.frequency))
+                    obj.put("security", sec)
+                    arr.put(obj)
+                }
+            } catch (_: Exception) {}
+            return arr.toString()
+        }
+
+        @Suppress("DEPRECATION")
+        @JavascriptInterface
+        fun connectWifi(ssid: String, password: String): String {
+            val obj = JSONObject()
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                if (!wm.isWifiEnabled) {
+                    wm.isWifiEnabled = true
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val specBuilder = WifiNetworkSpecifier.Builder()
+                        .setSsidPattern(PatternMatcher(ssid, PatternMatcher.PATTERN_LITERAL))
+                    if (password.isNotEmpty()) {
+                        specBuilder.setWpa2Passphrase(password)
+                    }
+                    val request = NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                        .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .setNetworkSpecifier(specBuilder.build())
+                        .build()
+                    val cm = applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                    cm.requestNetwork(request, object : ConnectivityManager.NetworkCallback() {
+                        override fun onAvailable(network: Network) {
+                            cm.bindProcessToNetwork(network)
+                        }
+                    })
+                    obj.put("status", "prompt_shown")
+                    obj.put("message", "Android connect prompt triggered for $ssid")
+                } else {
+                    val conf = WifiConfiguration()
+                    conf.SSID = "\"$ssid\""
+                    if (password.isEmpty()) {
+                        conf.allowedKeyManagement.set(WifiConfiguration.KeyMgmt.NONE)
+                    } else {
+                        conf.preSharedKey = "\"$password\""
+                    }
+                    val netId = wm.addNetwork(conf)
+                    if (netId != -1) {
+                        wm.disconnect()
+                        wm.enableNetwork(netId, true)
+                        wm.reconnect()
+                        obj.put("status", "connecting")
+                        obj.put("message", "Connecting to $ssid...")
+                    } else {
+                        obj.put("status", "error")
+                        obj.put("message", "Could not add network")
+                    }
+                }
+            } catch (e: Exception) {
+                obj.put("status", "error")
+                obj.put("message", e.message ?: "Connect failed")
+            }
+            return obj.toString()
+        }
+
+        @Suppress("DEPRECATION")
+        @JavascriptInterface
+        fun getConnectedWifi(): String {
+            val obj = JSONObject()
+            try {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                val info = wm.connectionInfo
+                val dhcp = wm.dhcpInfo
+                val connected = info != null && info.networkId != -1 && info.ipAddress != 0
+                obj.put("connected", connected)
+                if (connected) {
+                    val rawSsid = info.ssid?.replace("\"", "") ?: "Unknown"
+                    val rssi = info.rssi
+                    obj.put("ssid", if (rawSsid == "<unknown ssid>") "Connected (Enable GPS)" else rawSsid)
+                    obj.put("ip", intToIp(info.ipAddress))
+                    obj.put("gateway", intToIp(dhcp.gateway))
+                    obj.put("speed", info.linkSpeed)
+                    obj.put("rssi", rssi)
+                    obj.put("quality", ((rssi + 100) * 2).coerceIn(0, 100))
+                    obj.put("frequency", info.frequency)
+                    obj.put("channel", freqToChannel(info.frequency))
+                }
+            } catch (_: Exception) { obj.put("connected", false) }
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun getLivePing(): Int = try {
+            val start = System.currentTimeMillis()
+            Socket().use { it.connect(InetSocketAddress("8.8.8.8", 53), 1500) }
+            (System.currentTimeMillis() - start).toInt()
+        } catch (_: Exception) { -1 }
+
+        @SuppressLint("MissingPermission")
+        @JavascriptInterface
+        fun getMobileDataInfo(): String {
+            val obj = JSONObject()
+            try {
+                val tm = applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+                obj.put("operator", tm.networkOperatorName.ifEmpty { "No SIM / Unknown" })
+                obj.put("roaming", tm.isNetworkRoaming)
+                obj.put("dataState", when (tm.dataState) {
+                    TelephonyManager.DATA_CONNECTED -> "CONNECTED"
+                    TelephonyManager.DATA_CONNECTING -> "CONNECTING"
+                    TelephonyManager.DATA_SUSPENDED -> "SUSPENDED"
+                    else -> "DISCONNECTED"
+                })
+                val netType = try {
+                    val t = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) tm.dataNetworkType else {
+                        @Suppress("DEPRECATION") tm.networkType
+                    }
+                    when (t) {
+                        20 -> "5G NR"
+                        13 -> "4G LTE"
+                        3, 8, 9, 10, 15 -> "3G HSPA"
+                        1, 2, 4, 7, 11 -> "2G EDGE"
+                        else -> "UNKNOWN"
+                    }
+                } catch (_: SecurityException) { "PERM REQUIRED" }
+                var dbm = -999
+                var level = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val cell = tm.signalStrength?.cellSignalStrengths?.firstOrNull()
+                    if (cell != null) { dbm = cell.dbm; level = cell.level }
+                }
+                obj.put("networkType", netType)
+                obj.put("dbm", dbm)
+                obj.put("level", level)
+            } catch (_: Exception) {
+                obj.put("operator", "Unavailable")
+                obj.put("networkType", "N/A")
+                obj.put("dataState", "ERROR")
+                obj.put("roaming", false)
+                obj.put("dbm", -999)
+                obj.put("level", 0)
+            }
+            return obj.toString()
+        }
+
+        @JavascriptInterface
+        fun getLiveSpeed(): String {
+            val now = System.currentTimeMillis()
+            val rx = TrafficStats.getTotalRxBytes()
+            val tx = TrafficStats.getTotalTxBytes()
+            val dt = ((now - lastSpeedTime).coerceAtLeast(100)) / 1000.0
+            val down = if (rx >= lastRxBytes) ((rx - lastRxBytes) / 1024.0) / dt else 0.0
+            val up = if (tx >= lastTxBytes) ((tx - lastTxBytes) / 1024.0) / dt else 0.0
+            lastRxBytes = rx; lastTxBytes = tx; lastSpeedTime = now
+            val obj = JSONObject()
+            obj.put("down", String.format(Locale.US, "%.1f", down))
+            obj.put("up", String.format(Locale.US, "%.1f", up))
+            return obj.toString()
+        }
+    }
+}
