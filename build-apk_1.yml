@@ -1,0 +1,541 @@
+name: Build Ishan Srivastava APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate Project Files
+        run: |
+          mkdir -p app/src/main/java/com/ishan/cyberwifi app/src/main/assets
+
+          cat << 'EOF' > settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "IshanSrivastava"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat << 'EOF' > app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.ishan.cyberwifi'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.ishan.cyberwifi"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          dependencies {}
+          EOF
+
+          cat << 'EOF' > app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+              <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <application
+                  android:label="Ishan Srivastava"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > app/src/main/java/com/ishan/cyberwifi/MainActivity.kt
+          package com.ishan.cyberwifi
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.app.Activity
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.TrafficStats
+          import android.net.wifi.WifiManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.telephony.TelephonyManager
+          import android.webkit.JavascriptInterface
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.InetSocketAddress
+          import java.net.Socket
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private lateinit var webView: WebView
+              private var lastRxBytes: Long = 0
+              private var lastTxBytes: Long = 0
+              private var lastSpeedTime: Long = 0
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  window.statusBarColor = Color.parseColor("#020403")
+                  window.navigationBarColor = Color.parseColor("#020403")
+                  lastRxBytes = TrafficStats.getTotalRxBytes()
+                  lastTxBytes = TrafficStats.getTotalTxBytes()
+                  lastSpeedTime = System.currentTimeMillis()
+                  requestAppPermissions()
+
+                  webView = WebView(this)
+                  webView.setBackgroundColor(Color.parseColor("#020403"))
+                  webView.settings.javaScriptEnabled = true
+                  webView.settings.domStorageEnabled = true
+                  webView.webViewClient = WebViewClient()
+                  webView.addJavascriptInterface(CyberBridge(), "AndroidBridge")
+                  webView.loadUrl("file:///android_asset/index.html")
+                  setContentView(webView)
+              }
+
+              private fun requestAppPermissions() {
+                  val perms = arrayOf(
+                      Manifest.permission.ACCESS_FINE_LOCATION,
+                      Manifest.permission.ACCESS_COARSE_LOCATION,
+                      Manifest.permission.READ_PHONE_STATE
+                  )
+                  val missing = perms.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 101)
+              }
+
+              private fun freqToChannel(freq: Int): Int = when {
+                  freq == 2484 -> 14
+                  freq in 2412..2472 -> (freq - 2412) / 5 + 1
+                  freq in 5170..5825 -> (freq - 5000) / 5
+                  else -> 0
+              }
+
+              private fun intToIp(ip: Int): String =
+                  "${ip and 0xFF}.${(ip shr 8) and 0xFF}.${(ip shr 16) and 0xFF}.${(ip shr 24) and 0xFF}"
+
+              inner class CyberBridge {
+                  @Suppress("DEPRECATION")
+                  @JavascriptInterface
+                  fun scanWifi(): String {
+                      val arr = JSONArray()
+                      try {
+                          val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                          wm.startScan()
+                          for (r in wm.scanResults ?: emptyList()) {
+                              val obj = JSONObject()
+                              val cap = r.capabilities ?: ""
+                              val sec = when {
+                                  cap.contains("WPA3") -> "WPA3"
+                                  cap.contains("WPA2") -> "WPA2"
+                                  cap.contains("WPA") -> "WPA"
+                                  cap.contains("WEP") -> "WEP"
+                                  else -> "OPEN"
+                              }
+                              obj.put("ssid", if (r.SSID.isNullOrEmpty()) "<Hidden>" else r.SSID)
+                              obj.put("level", r.level)
+                              obj.put("frequency", r.frequency)
+                              obj.put("channel", freqToChannel(r.frequency))
+                              obj.put("security", sec)
+                              arr.put(obj)
+                          }
+                      } catch (_: Exception) {}
+                      return arr.toString()
+                  }
+
+                  @Suppress("DEPRECATION")
+                  @JavascriptInterface
+                  fun getConnectedWifi(): String {
+                      val obj = JSONObject()
+                      try {
+                          val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+                          val info = wm.connectionInfo
+                          val dhcp = wm.dhcpInfo
+                          val connected = info != null && info.networkId != -1 && info.ipAddress != 0
+                          obj.put("connected", connected)
+                          if (connected) {
+                              val rawSsid = info.ssid?.replace("\"", "") ?: "Unknown"
+                              val rssi = info.rssi
+                              obj.put("ssid", if (rawSsid == "<unknown ssid>") "Connected (Enable GPS)" else rawSsid)
+                              obj.put("ip", intToIp(info.ipAddress))
+                              obj.put("gateway", intToIp(dhcp.gateway))
+                              obj.put("speed", info.linkSpeed)
+                              obj.put("rssi", rssi)
+                              obj.put("quality", ((rssi + 100) * 2).coerceIn(0, 100))
+                              obj.put("frequency", info.frequency)
+                              obj.put("channel", freqToChannel(info.frequency))
+                          }
+                      } catch (_: Exception) { obj.put("connected", false) }
+                      return obj.toString()
+                  }
+
+                  @JavascriptInterface
+                  fun getLivePing(): Int = try {
+                      val start = System.currentTimeMillis()
+                      Socket().use { it.connect(InetSocketAddress("8.8.8.8", 53), 1500) }
+                      (System.currentTimeMillis() - start).toInt()
+                  } catch (_: Exception) { -1 }
+
+                  @SuppressLint("MissingPermission")
+                  @JavascriptInterface
+                  fun getMobileDataInfo(): String {
+                      val obj = JSONObject()
+                      try {
+                          val tm = applicationContext.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
+                          obj.put("operator", tm.networkOperatorName.ifEmpty { "No SIM / Unknown" })
+                          obj.put("roaming", tm.isNetworkRoaming)
+                          obj.put("dataState", when (tm.dataState) {
+                              TelephonyManager.DATA_CONNECTED -> "CONNECTED"
+                              TelephonyManager.DATA_CONNECTING -> "CONNECTING"
+                              TelephonyManager.DATA_SUSPENDED -> "SUSPENDED"
+                              else -> "DISCONNECTED"
+                          })
+                          val netType = try {
+                              val t = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) tm.dataNetworkType else {
+                                  @Suppress("DEPRECATION") tm.networkType
+                              }
+                              when (t) {
+                                  20 -> "5G NR"
+                                  13 -> "4G LTE"
+                                  3, 8, 9, 10, 15 -> "3G HSPA"
+                                  1, 2, 4, 7, 11 -> "2G EDGE"
+                                  else -> "UNKNOWN"
+                              }
+                          } catch (_: SecurityException) { "PERM REQUIRED" }
+                          var dbm = -999
+                          var level = 0
+                          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                              val cell = tm.signalStrength?.cellSignalStrengths?.firstOrNull()
+                              if (cell != null) { dbm = cell.dbm; level = cell.level }
+                          }
+                          obj.put("networkType", netType)
+                          obj.put("dbm", dbm)
+                          obj.put("level", level)
+                      } catch (_: Exception) {
+                          obj.put("operator", "Unavailable")
+                          obj.put("networkType", "N/A")
+                          obj.put("dataState", "ERROR")
+                          obj.put("roaming", false)
+                          obj.put("dbm", -999)
+                          obj.put("level", 0)
+                      }
+                      return obj.toString()
+                  }
+
+                  @JavascriptInterface
+                  fun getLiveSpeed(): String {
+                      val now = System.currentTimeMillis()
+                      val rx = TrafficStats.getTotalRxBytes()
+                      val tx = TrafficStats.getTotalTxBytes()
+                      val dt = ((now - lastSpeedTime).coerceAtLeast(100)) / 1000.0
+                      val down = if (rx >= lastRxBytes) ((rx - lastRxBytes) / 1024.0) / dt else 0.0
+                      val up = if (tx >= lastTxBytes) ((tx - lastTxBytes) / 1024.0) / dt else 0.0
+                      lastRxBytes = rx; lastTxBytes = tx; lastSpeedTime = now
+                      val obj = JSONObject()
+                      obj.put("down", String.format(Locale.US, "%.1f", down))
+                      obj.put("up", String.format(Locale.US, "%.1f", up))
+                      return obj.toString()
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > app/src/main/assets/index.html
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+          <title>Ishan Srivastava</title>
+          <style>
+            :root { --bg:#020403; --card:rgba(0,18,9,0.78); --green:#00ff41; --cyan:#00f3ff; --yellow:#ffe600; --red:#ff2a4b; --border:rgba(0,255,65,0.32); }
+            * { box-sizing:border-box; margin:0; padding:0; -webkit-tap-highlight-color:transparent; }
+            body { background:var(--bg); background-image:linear-gradient(rgba(0,255,65,0.06) 1px,transparent 1px),linear-gradient(90deg,rgba(0,255,65,0.06) 1px,transparent 1px); background-size:26px 26px; color:var(--green); font-family:'Courier New',monospace; min-height:100vh; padding-bottom:78px; }
+            header { position:sticky; top:0; z-index:20; background:rgba(2,4,3,0.92); border-bottom:1px solid var(--border); padding:14px 16px; display:flex; justify-content:space-between; align-items:center; box-shadow:0 0 18px rgba(0,255,65,0.15); }
+            .brand { font-size:17px; font-weight:bold; letter-spacing:1.5px; text-shadow:0 0 8px var(--green); }
+            .brand span { color:var(--cyan); text-shadow:0 0 8px var(--cyan); }
+            .status-pill { font-size:11px; color:var(--cyan); border:1px solid rgba(0,243,255,0.45); padding:3px 8px; border-radius:4px; display:flex; align-items:center; gap:6px; }
+            .dot { width:7px; height:7px; border-radius:50%; background:var(--green); box-shadow:0 0 8px var(--green); animation:blink 1.2s infinite; }
+            @keyframes blink { 0%,100%{opacity:1;} 50%{opacity:0.25;} }
+            main { padding:14px; }
+            .tab-view { display:none; }
+            .tab-view.active { display:block; }
+            .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; margin-bottom:12px; box-shadow:0 0 12px rgba(0,255,65,0.08); }
+            .card-title { font-size:12px; color:var(--cyan); letter-spacing:1.2px; margin-bottom:10px; border-bottom:1px dashed rgba(0,243,255,0.25); padding-bottom:6px; display:flex; justify-content:space-between; }
+            .radar-box { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+            .radar { position:relative; width:74px; height:74px; border-radius:50%; border:1.5px solid var(--green); background:radial-gradient(circle,rgba(0,255,65,0.16) 0%,rgba(0,0,0,0.85) 70%); box-shadow:0 0 14px rgba(0,255,65,0.35); overflow:hidden; flex-shrink:0; }
+            .radar::before { content:""; position:absolute; inset:14px; border-radius:50%; border:1px dashed rgba(0,255,65,0.45); }
+            .radar-sweep { position:absolute; top:50%; left:50%; width:50%; height:50%; transform-origin:0% 0%; background:linear-gradient(45deg,rgba(0,255,65,0.75),transparent 65%); animation:sweep 2s linear infinite; }
+            @keyframes sweep { from{transform:rotate(0deg);} to{transform:rotate(360deg);} }
+            .btn { background:rgba(0,255,65,0.12); color:var(--green); border:1px solid var(--green); padding:9px 14px; border-radius:6px; font-family:inherit; font-size:12px; font-weight:bold; cursor:pointer; }
+            .sig-strong { color:var(--green); text-shadow:0 0 6px var(--green); }
+            .sig-med { color:var(--yellow); text-shadow:0 0 6px var(--yellow); }
+            .sig-weak { color:var(--red); text-shadow:0 0 6px var(--red); }
+            .wifi-item { background:rgba(0,12,6,0.85); border:1px solid rgba(0,255,65,0.25); border-left:3px solid var(--green); border-radius:6px; padding:11px; margin-bottom:9px; }
+            .wifi-item.med { border-left-color:var(--yellow); }
+            .wifi-item.weak { border-left-color:var(--red); }
+            .wifi-top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+            .wifi-ssid { font-size:14px; font-weight:bold; color:#eafff0; }
+            .wifi-meta { display:flex; flex-wrap:wrap; gap:6px; font-size:11px; color:rgba(0,243,255,0.85); }
+            .tag { background:rgba(0,243,255,0.1); border:1px solid rgba(0,243,255,0.3); padding:2px 6px; border-radius:4px; }
+            .bar-bg { height:4px; background:rgba(255,255,255,0.1); border-radius:2px; margin-top:8px; overflow:hidden; }
+            .bar-fill { height:100%; }
+            .stat-grid { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+            .stat-box { background:rgba(0,0,0,0.55); border:1px solid rgba(0,255,65,0.22); border-radius:6px; padding:10px; }
+            .stat-label { font-size:10px; color:rgba(0,243,255,0.78); margin-bottom:4px; }
+            .stat-val { font-size:15px; font-weight:bold; color:var(--green); word-break:break-all; }
+            canvas { width:100%; height:210px; background:rgba(0,6,3,0.9); border:1px solid rgba(0,255,65,0.3); border-radius:6px; display:block; }
+            .ch-row { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px; }
+            .ch-badge { padding:4px 8px; border-radius:4px; font-size:11px; font-weight:bold; }
+            .ch-best { background:rgba(0,255,65,0.15); border:1px solid var(--green); color:var(--green); }
+            .ch-crowd { background:rgba(255,42,75,0.15); border:1px solid var(--red); color:var(--red); }
+            nav { position:fixed; bottom:0; left:0; right:0; height:66px; background:rgba(2,5,3,0.96); border-top:1px solid var(--border); display:grid; grid-template-columns:repeat(4,1fr); z-index:30; }
+            .nav-btn { background:none; border:none; color:rgba(0,255,65,0.45); font-family:inherit; font-size:10px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; }
+            .nav-btn .ico { font-size:18px; }
+            .nav-btn.active { color:var(--green); text-shadow:0 0 8px var(--green); border-top:2px solid var(--cyan); background:rgba(0,255,65,0.08); }
+          </style>
+          </head>
+          <body>
+          <header>
+            <div class="brand">&gt;_ ISHAN <span>SRIVASTAVA</span></div>
+            <div class="status-pill"><div class="dot"></div>SYS_LIVE</div>
+          </header>
+          <main>
+            <section id="tab-scanner" class="tab-view active">
+              <div class="card">
+                <div class="radar-box">
+                  <div class="radar"><div class="radar-sweep"></div></div>
+                  <div style="flex:1;">
+                    <div style="font-size:13px;font-weight:bold;color:var(--cyan);">WI-FI RADAR SCANNER</div>
+                    <div id="scan-status" style="font-size:11px;margin:4px 0 8px;opacity:0.85;">Initializing RF sweep...</div>
+                    <button class="btn" onclick="refreshScan()">[ RESCAN ]</button>
+                  </div>
+                </div>
+              </div>
+              <div id="wifi-list"></div>
+            </section>
+            <section id="tab-analyzer" class="tab-view">
+              <div class="card">
+                <div class="card-title"><span>2.4 GHz SIGNAL GRAPH</span><span id="ap-count">0 APs</span></div>
+                <canvas id="signalCanvas" width="360" height="210"></canvas>
+              </div>
+              <div class="card">
+                <div class="card-title">CHANNEL INTERFERENCE REPORT</div>
+                <div style="font-size:11px;color:var(--green);margin-bottom:4px;">BEST CHANNELS:</div>
+                <div id="best-channels" class="ch-row"></div>
+                <div style="font-size:11px;color:var(--red);margin:12px 0 4px;">CROWDED CHANNELS:</div>
+                <div id="crowded-channels" class="ch-row"></div>
+              </div>
+            </section>
+            <section id="tab-mywifi" class="tab-view">
+              <div class="card">
+                <div class="card-title"><span>CONNECTED WI-FI</span><span id="wifi-conn-badge">CHECKING</span></div>
+                <div class="stat-grid">
+                  <div class="stat-box" style="grid-column:span 2;"><div class="stat-label">NETWORK SSID</div><div class="stat-val" id="cw-ssid">--</div></div>
+                  <div class="stat-box"><div class="stat-label">IP ADDRESS</div><div class="stat-val" id="cw-ip">--</div></div>
+                  <div class="stat-box"><div class="stat-label">GATEWAY</div><div class="stat-val" id="cw-gw">--</div></div>
+                  <div class="stat-box"><div class="stat-label">LINK SPEED</div><div class="stat-val" id="cw-speed">--</div></div>
+                  <div class="stat-box"><div class="stat-label">SIGNAL QUALITY</div><div class="stat-val" id="cw-qual">--</div></div>
+                  <div class="stat-box"><div class="stat-label">CHANNEL / FREQ</div><div class="stat-val" id="cw-freq">--</div></div>
+                  <div class="stat-box"><div class="stat-label">LIVE PING</div><div class="stat-val" id="cw-ping">--</div></div>
+                </div>
+              </div>
+            </section>
+            <section id="tab-mobile" class="tab-view">
+              <div class="card">
+                <div class="card-title"><span>CELLULAR TELEMETRY</span><span id="md-type">--</span></div>
+                <div class="stat-grid">
+                  <div class="stat-box" style="grid-column:span 2;"><div class="stat-label">SIM OPERATOR</div><div class="stat-val" id="md-op">--</div></div>
+                  <div class="stat-box"><div class="stat-label">DATA STATUS</div><div class="stat-val" id="md-state">--</div></div>
+                  <div class="stat-box"><div class="stat-label">ROAMING</div><div class="stat-val" id="md-roam">--</div></div>
+                  <div class="stat-box" style="grid-column:span 2;"><div class="stat-label">SIGNAL STRENGTH</div><div class="stat-val" id="md-sig">--</div></div>
+                </div>
+              </div>
+              <div class="card">
+                <div class="card-title">LIVE TRAFFIC MONITOR</div>
+                <div class="stat-grid">
+                  <div class="stat-box"><div class="stat-label">DOWNLOAD</div><div class="stat-val sig-strong" id="spd-down">0.0 KB/s</div></div>
+                  <div class="stat-box"><div class="stat-label">UPLOAD</div><div class="stat-val" style="color:var(--cyan);" id="spd-up">0.0 KB/s</div></div>
+                </div>
+              </div>
+            </section>
+          </main>
+          <nav>
+            <button class="nav-btn active" onclick="switchTab('scanner',this)"><span class="ico">◎</span><span>SCANNER</span></button>
+            <button class="nav-btn" onclick="switchTab('analyzer',this)"><span class="ico">∿</span><span>ANALYZER</span></button>
+            <button class="nav-btn" onclick="switchTab('mywifi',this)"><span class="ico">◈</span><span>MY WI-FI</span></button>
+            <button class="nav-btn" onclick="switchTab('mobile',this)"><span class="ico">▲</span><span>MOBILE DATA</span></button>
+          </nav>
+          <script>
+            let scannedNetworks = [];
+            const hasBridge = typeof window.AndroidBridge !== 'undefined';
+            function switchTab(id, btn) {
+              document.querySelectorAll('.tab-view').forEach(e => e.classList.remove('active'));
+              document.querySelectorAll('.nav-btn').forEach(e => e.classList.remove('active'));
+              document.getElementById('tab-' + id).classList.add('active');
+              btn.classList.add('active');
+              if (id === 'analyzer') drawAnalyzer();
+              if (id === 'mywifi') updateConnectedWifi();
+              if (id === 'mobile') updateMobileData();
+            }
+            function sigClass(dbm) {
+              if (dbm >= -60) return { cls:'sig-strong', item:'', color:'#00ff41' };
+              if (dbm >= -75) return { cls:'sig-med', item:'med', color:'#ffe600' };
+              return { cls:'sig-weak', item:'weak', color:'#ff2a4b' };
+            }
+            function refreshScan() {
+              if (hasBridge) { try { scannedNetworks = JSON.parse(AndroidBridge.scanWifi()); } catch(e) { scannedNetworks = []; } }
+              scannedNetworks.sort((a,b) => b.level - a.level);
+              document.getElementById('scan-status').textContent = scannedNetworks.length ? `Detected ${scannedNetworks.length} networks` : '0 networks (Turn ON Wi-Fi & GPS)';
+              const list = document.getElementById('wifi-list'); list.innerHTML = '';
+              scannedNetworks.forEach(n => {
+                const s = sigClass(n.level);
+                const pct = Math.max(5, Math.min(100, (n.level + 100) * 2));
+                list.innerHTML += `<div class="wifi-item ${s.item}"><div class="wifi-top"><div class="wifi-ssid">${n.ssid}</div><div class="${s.cls}">${n.level} dBm</div></div><div class="wifi-meta"><span class="tag">${n.security}</span><span class="tag">${n.frequency >= 5000 ? '5 GHz' : '2.4 GHz'}</span><span class="tag">CH ${n.channel}</span></div><div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${s.color};"></div></div></div>`;
+              });
+              drawAnalyzer();
+            }
+            function drawAnalyzer() {
+              const c = document.getElementById('signalCanvas'), ctx = c.getContext('2d'), W = c.width, H = c.height;
+              ctx.clearRect(0,0,W,H);
+              ctx.strokeStyle = 'rgba(0,255,65,0.16)';
+              for (let y=25; y<H-25; y+=35) { ctx.beginPath(); ctx.moveTo(30,y); ctx.lineTo(W-10,y); ctx.stroke(); }
+              ctx.fillStyle = 'rgba(0,243,255,0.7)'; ctx.font = '10px monospace';
+              for (let ch=1; ch<=13; ch+=2) ctx.fillText('C'+ch, 35+((ch-1)/13)*(W-55)-6, H-8);
+              const chLoad = {}; for (let i=1;i<=13;i++) chLoad[i]=0;
+              const nets = scannedNetworks.filter(n => n.channel >= 1 && n.channel <= 14);
+              document.getElementById('ap-count').textContent = nets.length + ' APs';
+              const cols = ['#00ff41','#00f3ff','#ffe600','#ff2a4b','#bd00ff'];
+              nets.forEach((n,i) => {
+                if (chLoad[n.channel] !== undefined) chLoad[n.channel]++;
+                const cx = 35+((n.channel-1)/13)*(W-55), py = Math.max(22, Math.min(H-30, 22+((-30-n.level)/70)*(H-55))), col = cols[i%cols.length];
+                ctx.beginPath(); ctx.moveTo(cx-38,H-24); ctx.quadraticCurveTo(cx,py-18,cx+38,H-24);
+                ctx.strokeStyle = col; ctx.lineWidth = 2; ctx.stroke();
+                ctx.fillStyle = col; ctx.fillText(n.ssid.substring(0,9), cx-22, py-2);
+              });
+              const b = document.getElementById('best-channels'), cr = document.getElementById('crowded-channels'); b.innerHTML=''; cr.innerHTML='';
+              [1,6,11].forEach(ch => {
+                if (chLoad[ch] <= 1) b.innerHTML += `<span class="ch-badge ch-best">CH ${ch} (${chLoad[ch]} AP)</span>`;
+                else cr.innerHTML += `<span class="ch-badge ch-crowd">CH ${ch} (${chLoad[ch]} APs)</span>`;
+              });
+              if (!cr.innerHTML) cr.innerHTML = '<span class="ch-badge ch-best">None</span>';
+            }
+            function updateConnectedWifi() {
+              if (!hasBridge) return;
+              try {
+                const d = JSON.parse(AndroidBridge.getConnectedWifi());
+                document.getElementById('wifi-conn-badge').textContent = d.connected ? 'ONLINE' : 'OFFLINE';
+                document.getElementById('cw-ssid').textContent = d.connected ? d.ssid : 'Not Connected';
+                document.getElementById('cw-ip').textContent = d.connected ? d.ip : '--';
+                document.getElementById('cw-gw').textContent = d.connected ? d.gateway : '--';
+                document.getElementById('cw-speed').textContent = d.connected ? d.speed + ' Mbps' : '--';
+                document.getElementById('cw-qual').textContent = d.connected ? `${d.quality}% (${d.rssi} dBm)` : '--';
+                document.getElementById('cw-freq').textContent = d.connected ? `CH ${d.channel} (${d.frequency} MHz)` : '--';
+                const p = AndroidBridge.getLivePing();
+                document.getElementById('cw-ping').textContent = p >= 0 ? p + ' ms' : 'TIMEOUT';
+              } catch(e) {}
+            }
+            function updateMobileData() {
+              if (!hasBridge) return;
+              try {
+                const m = JSON.parse(AndroidBridge.getMobileDataInfo());
+                document.getElementById('md-op').textContent = m.operator;
+                document.getElementById('md-type').textContent = m.networkType;
+                document.getElementById('md-state').textContent = m.dataState;
+                document.getElementById('md-roam').textContent = m.roaming ? 'ROAMING ON' : 'HOME';
+                document.getElementById('md-sig').textContent = m.dbm > -200 ? `${m.dbm} dBm (Lvl ${m.level}/4)` : `Level ${m.level}/4`;
+              } catch(e) {}
+            }
+            function updateSpeed() {
+              if (!hasBridge) return;
+              try {
+                const s = JSON.parse(AndroidBridge.getLiveSpeed());
+                document.getElementById('spd-down').textContent = s.down + ' KB/s';
+                document.getElementById('spd-up').textContent = s.up + ' KB/s';
+              } catch(e) {}
+            }
+            refreshScan(); updateConnectedWifi(); updateMobileData();
+            setInterval(updateSpeed, 1500);
+          </script>
+          </body>
+          </html>
+          EOF
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ishan-Srivastava-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
